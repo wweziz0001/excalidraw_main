@@ -146,6 +146,8 @@ import { AIComponents } from "./components/AI";
 import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
 import { isElementLink } from "@excalidraw/excalidraw/element/elementLink";
 
+import { AppSidebar } from "./components/AppSidebar";
+
 import "./components/CanvasesPanel.scss";
 
 polyfill();
@@ -1692,6 +1694,21 @@ const ExcalidrawWrapper = () => {
           }}
         />
 
+        <AppSidebar
+          backendLoggedIn={backendLoggedIn}
+          backendCanvases={backendCanvases}
+          backendLoadingCanvases={backendLoadingCanvases}
+          currentCanvasId={currentCanvasId}
+          currentCanvasName={currentCanvasName}
+          canvasNameInput={canvasNameInput}
+          onCanvasNameInputChange={setCanvasNameInput}
+          onCreateCanvas={handleCreateCanvas}
+          onSaveCurrentCanvas={handleSaveCurrentCanvas}
+          onSaveAsCanvas={handleSaveAsCanvas}
+          onOpenCanvas={handleOpenCanvas}
+          onDeleteCanvas={handleDeleteCanvas}
+          onRenameCanvas={handleRenameCanvas}
+        />
         {errorMessage && (
           <ErrorDialog onClose={() => setErrorMessage("")}>
             {errorMessage}
