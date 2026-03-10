@@ -8,6 +8,8 @@ import { POINTER_EVENTS } from "@excalidraw/excalidraw/constants";
 export const AppWelcomeScreen: React.FC<{
   onCollabDialogOpen: () => any;
   isCollabEnabled: boolean;
+  backendLoggedIn: boolean;
+  onBackendLogin: () => void;
 }> = React.memo((props) => {
   const { t } = useI18n();
   let headingContent;

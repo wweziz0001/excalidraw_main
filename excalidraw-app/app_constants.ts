@@ -8,6 +8,7 @@ export const SYNC_BROWSER_TABS_TIMEOUT = 50;
 export const CURSOR_SYNC_TIMEOUT = 33; // ~30fps
 export const DELETED_ELEMENT_TIMEOUT = 24 * 60 * 60 * 1000; // 1 day
 
+// should be aligned with MAX_ALLOWED_FILE_BYTES
 export const FILE_UPLOAD_MAX_BYTES = 3 * 1024 * 1024; // 3 MiB
 // 1 year (https://stackoverflow.com/a/25201898/927631)
 export const FILE_CACHE_MAX_AGE_SEC = 31536000;
@@ -57,3 +58,11 @@ export const COOKIES = {
 export const isExcalidrawPlusSignedUser = document.cookie.includes(
   COOKIES.AUTH_STATE_COOKIE,
 );
+
+export const BACKEND_V2_URL =
+  import.meta.env.VITE_APP_HTTP_STORAGE_BACKEND_URL || "";
+export const AUTH_BACKEND_URL = import.meta.env.VITE_APP_AUTH_BACKEND || "";
+export const AI_BACKEND_URL = import.meta.env.VITE_APP_AI_BACKEND || "";
+export const ENABLE_BACKEND_AUTH =
+  import.meta.env.VITE_APP_ENABLE_BACKEND_AUTH === "true";
+export const BACKEND_JWT_STORAGE_KEY = "EXCALIDRAW_BACKEND_JWT";

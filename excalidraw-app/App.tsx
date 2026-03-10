@@ -25,6 +25,7 @@ import {
   TTDDialogTrigger,
   CaptureUpdateAction,
   reconcileElements,
+  exportToCanvas,
 } from "@excalidraw/excalidraw";
 import type {
   AppState,
@@ -48,7 +49,19 @@ import {
   isExcalidrawPlusSignedUser,
   STORAGE_KEYS,
   SYNC_BROWSER_TABS_TIMEOUT,
+  ENABLE_BACKEND_AUTH,
 } from "./app_constants";
+import {
+  isBackendLoggedIn,
+  redirectToBackendLogin,
+  setBackendJwt,
+  getBackendDisplayName,
+  clearBackendJwt,
+  listCanvases,
+  saveCanvas,
+  getCanvas,
+  deleteCanvas,
+} from "./data/backend";
 import type { CollabAPI } from "./collab/Collab";
 import Collab, {
   collabAPIAtom,
@@ -132,6 +145,8 @@ import DebugCanvas, {
 import { AIComponents } from "./components/AI";
 import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
 import { isElementLink } from "@excalidraw/excalidraw/element/elementLink";
+
+import "./components/CanvasesPanel.scss";
 
 polyfill();
 
@@ -330,6 +345,21 @@ const initializeScene = async (opts: {
 
 const ExcalidrawWrapper = () => {
   const [errorMessage, setErrorMessage] = useState("");
+  const [backendLoggedIn, setBackendLoggedIn] = useState(false);
+  const [backendCanvases, setBackendCanvases] = useState<
+    Array<{ id: string; name: string; thumbnail?: string }>
+  >([]);
+  const [backendLoadingCanvases, setBackendLoadingCanvases] = useState(false);
+  const [backendDisplayName, setBackendDisplayName] = useState("");
+  const [currentCanvasId, setCurrentCanvasId] = useState<string | null>(null);
+  const [currentCanvasName, setCurrentCanvasName] = useState("");
+  const [currentCanvasIsDraft, setCurrentCanvasIsDraft] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [canvasNameInput, setCanvasNameInput] = useState("");
+  const [isCanvasesPanelOpen, setIsCanvasesPanelOpen] = useState(false);
+  const [hasExcalidrawSidebarOpen, setHasExcalidrawSidebarOpen] =
+    useState(false);
+
   const isCollabDisabled = isRunningInIframe();
 
   const { editorTheme, appTheme, setAppTheme } = useHandleAppTheme();
@@ -349,12 +379,121 @@ const ExcalidrawWrapper = () => {
 
   const debugCanvasRef = useRef<HTMLCanvasElement>(null);
 
+  const canvasesPanelRef = useRef<HTMLDivElement | null>(null);
+  const canvasesButtonRef = useRef<HTMLButtonElement | null>(null);
+  const orderedBackendCanvases = [...backendCanvases].sort((a, b) => {
+    if (a.id === currentCanvasId) {
+      return -1;
+    }
+    if (b.id === currentCanvasId) {
+      return 1;
+    }
+    return 0;
+  });
+  useEffect(() => {
+    if (!isCanvasesPanelOpen) {
+      return;
+    }
+
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+
+      if (!target) {
+        return;
+      }
+
+      const clickedInsidePanel =
+        canvasesPanelRef.current?.contains(target) ?? false;
+
+      const clickedOnButton =
+        canvasesButtonRef.current?.contains(target) ?? false;
+
+      if (!clickedInsidePanel && !clickedOnButton) {
+        setIsCanvasesPanelOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [isCanvasesPanelOpen]);
+
+  useEffect(() => {
+    const checkSidebar = () => {
+      const sidebar =
+        document.querySelector(".DefaultSidebar") ||
+        document.querySelector('[data-testid="default-sidebar"]') ||
+        document.querySelector(".sidebar");
+
+      if (!sidebar) {
+        setHasExcalidrawSidebarOpen(false);
+        return;
+      }
+
+      const styles = window.getComputedStyle(sidebar as Element);
+      const rect = (sidebar as Element).getBoundingClientRect();
+
+      const isVisible =
+        styles.display !== "none" &&
+        styles.visibility !== "hidden" &&
+        rect.width > 0 &&
+        rect.height > 0;
+
+      setHasExcalidrawSidebarOpen(isVisible);
+    };
+
+    checkSidebar();
+
+    const observer = new MutationObserver(() => {
+      checkSidebar();
+    });
+
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "data-state", "aria-hidden"],
+    });
+
+    window.addEventListener("resize", checkSidebar);
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", checkSidebar);
+    };
+  }, []);
+
   useEffect(() => {
     trackEvent("load", "frame", getFrame());
     // Delayed so that the app has a time to load the latest SW
     setTimeout(() => {
       trackEvent("load", "version", getVersion());
     }, VERSION_TIMEOUT);
+  }, []);
+
+  useEffect(() => {
+    if (!ENABLE_BACKEND_AUTH) {
+      return;
+    }
+
+    const url = new URL(window.location.href);
+    const token = url.searchParams.get("token");
+
+    if (token) {
+      setBackendJwt(token);
+      setBackendLoggedIn(true);
+      setBackendDisplayName(getBackendDisplayName());
+
+      url.searchParams.delete("token");
+      window.history.replaceState({}, "", url.toString());
+      return;
+    }
+
+    const loggedIn = isBackendLoggedIn();
+    setBackendLoggedIn(loggedIn);
+    setBackendDisplayName(loggedIn ? getBackendDisplayName() : "");
   }, []);
 
   const [excalidrawAPI, excalidrawRefCallback] =
@@ -665,11 +804,470 @@ const ExcalidrawWrapper = () => {
         () => forceRefresh((prev) => !prev),
       );
     }
-  };
 
+    if (backendLoggedIn && currentCanvasId) {
+      setHasUnsavedChanges(true);
+    }
+  };
+  const decodeBase64Utf8 = (value: string) => {
+    const binary = atob(value);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new TextDecoder("utf-8").decode(bytes);
+  };
+  const refreshBackendCanvases = useCallback(async () => {
+    try {
+      setBackendLoadingCanvases(true);
+      const canvases = await listCanvases();
+
+      setBackendCanvases(
+        canvases.map((item) => ({
+          id: item.id,
+          name: item.name || item.id,
+          thumbnail: item.thumbnail,
+        })),
+      );
+    } catch (error) {
+      console.error("Failed to load backend canvases", error);
+    } finally {
+      setBackendLoadingCanvases(false);
+    }
+  }, []);
+  const generateCanvasThumbnail = useCallback(async () => {
+    if (!excalidrawAPI) {
+      return "";
+    }
+
+    try {
+      const elements = excalidrawAPI
+        .getSceneElementsIncludingDeleted()
+        .filter((element) => !element.isDeleted);
+
+      if (!elements.length) {
+        return "";
+      }
+
+      const sourceCanvas = await exportToCanvas({
+        elements,
+        appState: {
+          ...excalidrawAPI.getAppState(),
+          exportBackground: true,
+          viewBackgroundColor:
+            excalidrawAPI.getAppState().viewBackgroundColor || "#ffffff",
+        },
+        files: excalidrawAPI.getFiles(),
+      });
+
+      const thumbnailWidth = 320;
+      const thumbnailHeight = 180;
+      const padding = 12;
+
+      const output = document.createElement("canvas");
+      output.width = thumbnailWidth;
+      output.height = thumbnailHeight;
+
+      const ctx = output.getContext("2d");
+      if (!ctx) {
+        return sourceCanvas.toDataURL("image/png");
+      }
+
+      ctx.fillStyle =
+        excalidrawAPI.getAppState().viewBackgroundColor || "#ffffff";
+      ctx.fillRect(0, 0, thumbnailWidth, thumbnailHeight);
+
+      const scale = Math.min(
+        (thumbnailWidth - padding * 2) / sourceCanvas.width,
+        (thumbnailHeight - padding * 2) / sourceCanvas.height,
+      );
+
+      const drawWidth = sourceCanvas.width * scale;
+      const drawHeight = sourceCanvas.height * scale;
+      const dx = (thumbnailWidth - drawWidth) / 2;
+      const dy = (thumbnailHeight - drawHeight) / 2;
+
+      ctx.drawImage(sourceCanvas, dx, dy, drawWidth, drawHeight);
+
+      return output.toDataURL("image/png");
+    } catch (error) {
+      console.error("Failed to generate thumbnail", error);
+      return "";
+    }
+  }, [excalidrawAPI]);
+  const createDraftCanvas = useCallback(async () => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    const draftId = `draft-${Date.now()}`;
+
+    await saveCanvas(draftId, {
+      name: "مسودة",
+      thumbnail: "",
+      data: {
+        elements: [],
+        appState: excalidrawAPI.getAppState(),
+        files: {},
+      },
+    });
+
+    setCurrentCanvasId(draftId);
+    setCurrentCanvasName("مسودة");
+    setCanvasNameInput("مسودة");
+    setCurrentCanvasIsDraft(true);
+
+    await refreshBackendCanvases();
+  }, [excalidrawAPI, refreshBackendCanvases]);
+  const parseStoredCanvasData = (rawData: unknown) => {
+    if (!rawData) {
+      return null;
+    }
+
+    if (typeof rawData === "string") {
+      try {
+        return JSON.parse(rawData);
+      } catch {
+        try {
+          return JSON.parse(decodeBase64Utf8(rawData));
+        } catch (error) {
+          console.error("Failed to parse stored canvas data", error);
+          return null;
+        }
+      }
+    }
+
+    if (typeof rawData === "object") {
+      return rawData;
+    }
+
+    return null;
+  };
+  const saveCanvasWithIdAndName = async (
+    canvasId: string,
+    canvasName: string,
+  ) => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    const elements = excalidrawAPI.getSceneElementsIncludingDeleted();
+    const appState = excalidrawAPI.getAppState();
+    const files = excalidrawAPI.getFiles();
+    const thumbnail = await generateCanvasThumbnail();
+
+    const payload = {
+      name: canvasName,
+      thumbnail,
+      data: {
+        elements,
+        appState,
+        files,
+      },
+    };
+
+    await saveCanvas(canvasId, payload);
+
+    setCurrentCanvasId(canvasId);
+    setCurrentCanvasName(canvasName);
+    setCanvasNameInput(canvasName);
+
+    await refreshBackendCanvases();
+  };
+  const handleCreateCanvas = async () => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    if (currentCanvasIsDraft && currentCanvasId) {
+      const confirmed = window.confirm(
+        "لديك مسودة حالية. سيتم حذفها وإنشاء مسودة جديدة. هل تريد المتابعة؟",
+      );
+
+      if (!confirmed) {
+        return;
+      }
+
+      await deleteCanvas(currentCanvasId);
+    } else if (currentCanvasId) {
+      await handleSaveCurrentCanvas();
+    }
+
+    excalidrawAPI.updateScene({
+      elements: [],
+      appState: {
+        ...getDefaultAppState(),
+        collaborators: new Map(),
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+
+    setCurrentCanvasId(null);
+    setCurrentCanvasName("");
+    setCanvasNameInput("");
+    setCurrentCanvasIsDraft(false);
+    setHasUnsavedChanges(false);
+
+    await createDraftCanvas();
+  };
+  const handleSaveCurrentCanvas = async () => {
+    if (!excalidrawAPI || !currentCanvasId) {
+      return;
+    }
+
+    if (currentCanvasIsDraft) {
+      const name = window.prompt("أدخل اسم اللوحة", "");
+      if (!name || !name.trim()) {
+        return;
+      }
+
+      const finalName = name.trim();
+
+      await saveCanvasWithIdAndName(currentCanvasId, finalName);
+      setCurrentCanvasName(finalName);
+      setCanvasNameInput(finalName);
+      setCurrentCanvasIsDraft(false);
+      setHasUnsavedChanges(false);
+      return;
+    }
+
+    const finalName = canvasNameInput.trim() || currentCanvasName || "Untitled";
+
+    await saveCanvasWithIdAndName(currentCanvasId, finalName);
+    setCurrentCanvasName(finalName);
+    setCanvasNameInput(finalName);
+    setHasUnsavedChanges(false);
+  };
+  const handleSaveAsCanvas = async () => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    const name = canvasNameInput.trim();
+    if (!name) {
+      setErrorMessage("Please enter a canvas name");
+      return;
+    }
+
+    const key = `canvas-${Date.now()}`;
+
+    try {
+      await saveCanvasWithIdAndName(key, name);
+    } catch (error) {
+      console.error("Failed to save canvas as new", error);
+      setErrorMessage("Failed to save canvas as new");
+    }
+  };
+  const handleOpenCanvas = async (canvasId: string) => {
+    if (!excalidrawAPI) {
+      return;
+    }
+
+    try {
+      if (currentCanvasId && currentCanvasId !== canvasId) {
+        if (currentCanvasIsDraft) {
+          const confirmed = window.confirm(
+            "اللوحة الحالية هي مسودة. عند الانتقال إلى لوحة محفوظة سيتم حذف هذه المسودة. هل تريد المتابعة؟",
+          );
+
+          if (!confirmed) {
+            return;
+          }
+
+          await deleteCanvas(currentCanvasId);
+          setCurrentCanvasId(null);
+          setCurrentCanvasName("");
+          setCanvasNameInput("");
+          setCurrentCanvasIsDraft(false);
+        } else {
+          await handleSaveCurrentCanvas();
+        }
+      }
+
+      const canvas = await getCanvas(canvasId);
+      const payload = canvas.data;
+
+      if (!payload) {
+        throw new Error("Canvas payload is empty");
+      }
+
+      setCurrentCanvasId(canvas.id || canvasId);
+      setCurrentCanvasName(canvas.name || "");
+      setCanvasNameInput(canvas.name || "");
+      setCurrentCanvasIsDraft(canvas.name === "مسودة");
+      setHasUnsavedChanges(false);
+
+      excalidrawAPI.updateScene({
+        elements: payload.elements || [],
+        appState: {
+          ...payload.appState,
+          collaborators: new Map(),
+        },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      if (payload.files) {
+        excalidrawAPI.addFiles(Object.values(payload.files));
+      }
+    } catch (error) {
+      console.error("Failed to open canvas", error);
+      setErrorMessage("Failed to open canvas");
+    }
+  };
+  const handleRenameCanvas = async (canvasId: string, newName: string) => {
+    if (!newName.trim()) {
+      setErrorMessage("Please enter a canvas name");
+      return;
+    }
+
+    try {
+      const canvas = await getCanvas(canvasId);
+      const payload = parseStoredCanvasData(canvas.data);
+
+      if (!payload) {
+        throw new Error("Canvas payload is empty or invalid");
+      }
+
+      await saveCanvas(canvasId, {
+        id: canvasId,
+        name: newName.trim(),
+        thumbnail: canvas.thumbnail || "",
+        data:
+          typeof canvas.data === "string"
+            ? canvas.data
+            : JSON.stringify(payload),
+      });
+
+      if (currentCanvasId === canvasId) {
+        setCurrentCanvasName(newName.trim());
+        setCanvasNameInput(newName.trim());
+      }
+
+      await refreshBackendCanvases();
+    } catch (error) {
+      console.error("Failed to rename canvas", error);
+      setErrorMessage("Failed to rename canvas");
+    }
+  };
+  const handleDeleteCanvas = async (canvasId: string) => {
+    const confirmed = window.confirm("هل أنت متأكد من حذف هذه اللوحة؟");
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      await deleteCanvas(canvasId);
+
+      if (currentCanvasId === canvasId) {
+        setCurrentCanvasId(null);
+        setCurrentCanvasName("");
+        setCanvasNameInput("");
+        setCurrentCanvasIsDraft(false);
+        setHasUnsavedChanges(false);
+      }
+
+      await refreshBackendCanvases();
+    } catch (error) {
+      console.error("Failed to delete canvas", error);
+      setErrorMessage("Failed to delete canvas");
+    }
+  };
+  const handleDuplicateCanvas = async (canvasId: string) => {
+    try {
+      const sourceCanvas = await getCanvas(canvasId);
+
+      if (!sourceCanvas?.data) {
+        throw new Error("Source canvas payload is empty");
+      }
+
+      const newId = `canvas-${Date.now()}`;
+      const newName = sourceCanvas.name
+        ? `${sourceCanvas.name} Copy`
+        : `Canvas ${new Date().toLocaleString()}`;
+
+      await saveCanvas(newId, {
+        name: newName,
+        thumbnail: sourceCanvas.thumbnail || "",
+        data: sourceCanvas.data,
+      });
+
+      await refreshBackendCanvases();
+    } catch (error) {
+      console.error("Failed to duplicate canvas", error);
+      setErrorMessage("Failed to duplicate canvas");
+    }
+  };
   const [latestShareableLink, setLatestShareableLink] = useState<string | null>(
     null,
   );
+
+  useEffect(() => {
+    if (!ENABLE_BACKEND_AUTH || !backendLoggedIn) {
+      return;
+    }
+
+    void refreshBackendCanvases();
+  }, [backendLoggedIn, refreshBackendCanvases]);
+  useEffect(() => {
+    if (!backendLoggedIn || !excalidrawAPI) {
+      return;
+    }
+
+    if (!currentCanvasId) {
+      void createDraftCanvas();
+    }
+  }, [backendLoggedIn, excalidrawAPI, currentCanvasId, createDraftCanvas]);
+  useEffect(() => {
+    if (
+      !backendLoggedIn ||
+      !currentCanvasId ||
+      !hasUnsavedChanges ||
+      !excalidrawAPI
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const elements = excalidrawAPI.getSceneElementsIncludingDeleted();
+        const appState = excalidrawAPI.getAppState();
+        const files = excalidrawAPI.getFiles();
+        const thumbnail = await generateCanvasThumbnail();
+
+        await saveCanvas(currentCanvasId, {
+          name: currentCanvasName || "مسودة",
+          thumbnail,
+          data: {
+            elements,
+            appState,
+            files,
+          },
+        });
+
+        setHasUnsavedChanges(false);
+
+        setBackendCanvases((prev) =>
+          prev.map((canvas) =>
+            canvas.id === currentCanvasId
+              ? {
+                  ...canvas,
+                  name: currentCanvasName || "مسودة",
+                  thumbnail,
+                }
+              : canvas,
+          ),
+        );
+      } catch (error) {
+        console.error("Failed to autosave canvas", error);
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    backendLoggedIn,
+    currentCanvasId,
+    currentCanvasName,
+    hasUnsavedChanges,
+    excalidrawAPI,
+    generateCanvasThumbnail,
+  ]);
 
   const onExportToBackend = async (
     exportedElements: readonly NonDeletedExcalidrawElement[],
@@ -841,11 +1439,157 @@ const ExcalidrawWrapper = () => {
         autoFocus={true}
         theme={editorTheme}
         renderTopRightUI={(isMobile) => {
-          if (isMobile || !collabAPI || isCollabDisabled) {
+          if (isMobile) {
             return null;
           }
           return (
             <div className="top-right-ui">
+              {collabError.message && <CollabError collabError={collabError} />}
+
+              {backendLoggedIn && (
+                <button
+                  ref={canvasesButtonRef}
+                  type="button"
+                  onClick={() => setIsCanvasesPanelOpen((prev) => !prev)}
+                  className="CanvasesPanelButton"
+                >
+                  <span aria-hidden="true">📁</span>
+                  <span>Canvases</span>
+                </button>
+              )}
+              {backendLoggedIn && isCanvasesPanelOpen && (
+                <div
+                  ref={canvasesPanelRef}
+                  className={`CanvasesPanel ${
+                    hasExcalidrawSidebarOpen ? "CanvasesPanel--withSidebar" : ""
+                  }`}
+                >
+                  <div className="CanvasesPanel__header">
+                    <div className="CanvasesPanel__title">My Canvases</div>
+                    <button
+                      type="button"
+                      className="CanvasesPanel__close"
+                      onClick={() => setIsCanvasesPanelOpen(false)}
+                    >
+                      Close
+                    </button>
+                  </div>
+
+                  {currentCanvasId && (
+                    <div className="CanvasesPanel__current">
+                      Current: {currentCanvasName || currentCanvasId}
+                    </div>
+                  )}
+
+                  {currentCanvasIsDraft && (
+                    <div className="CanvasesPanel__draftWarning">
+                      اللوحة الحالية هي مسودة. إذا انتقلت إلى لوحة محفوظة، سيتم
+                      حذف هذه المسودة.
+                    </div>
+                  )}
+
+                  <input
+                    type="text"
+                    value={canvasNameInput}
+                    onChange={(event) => setCanvasNameInput(event.target.value)}
+                    placeholder="Canvas name"
+                    className="CanvasesPanel__input"
+                  />
+
+                  <div className="CanvasesPanel__actions">
+                    <button
+                      type="button"
+                      onClick={handleCreateCanvas}
+                      className="CanvasesPanelPrimaryButton"
+                    >
+                      New Canvas
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSaveCurrentCanvas}
+                      className="CanvasesPanelPrimaryButton"
+                    >
+                      Save Current Canvas
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSaveAsCanvas}
+                      className="CanvasesPanelPrimaryButton"
+                    >
+                      Save As
+                    </button>
+                  </div>
+
+                  {backendLoadingCanvases ? (
+                    <div className="CanvasesPanel__loading">Loading…</div>
+                  ) : backendCanvases.length === 0 ? (
+                    <div className="CanvasesPanel__empty">No canvases yet</div>
+                  ) : (
+                    <ul className="CanvasesPanel__list">
+                      {orderedBackendCanvases.map((canvas) => (
+                        <li key={canvas.id} className="CanvasCard">
+                          <div
+                            className="CanvasCard__preview"
+                            onClick={() => handleOpenCanvas(canvas.id)}
+                          >
+                            {canvas.thumbnail ? (
+                              <img
+                                src={canvas.thumbnail}
+                                alt={canvas.name}
+                                className="CanvasCard__thumbnail"
+                              />
+                            ) : (
+                              <div className="CanvasCard__thumbnailPlaceholder">
+                                No thumbnail
+                              </div>
+                            )}
+
+                            <div
+                              className={`CanvasCard__name ${
+                                currentCanvasId === canvas.id
+                                  ? "CanvasCard__name--current"
+                                  : ""
+                              }`}
+                            >
+                              {canvas.name}
+                            </div>
+
+                            <div className="CanvasCard__meta">{canvas.id}</div>
+                          </div>
+
+                          <div className="CanvasCard__toolbar">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCanvas(canvas.id)}
+                              className="CanvasCard__action"
+                            >
+                              Open
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDuplicateCanvas(canvas.id)}
+                              className="CanvasCard__action"
+                            >
+                              Duplicate
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCanvas(canvas.id)}
+                              className="CanvasCard__action CanvasCard__action--danger"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               {collabError.message && <CollabError collabError={collabError} />}
               <LiveCollaborationTrigger
                 isCollaborating={isCollaborating}
@@ -870,10 +1614,26 @@ const ExcalidrawWrapper = () => {
           theme={appTheme}
           setTheme={(theme) => setAppTheme(theme)}
           refresh={() => forceRefresh((prev) => !prev)}
+          backendLoggedIn={backendLoggedIn}
+          backendDisplayName={backendDisplayName}
+          onBackendLogin={() => redirectToBackendLogin()}
+          onBackendLogout={() => {
+            clearBackendJwt();
+            setBackendLoggedIn(false);
+            setBackendDisplayName("");
+            setBackendCanvases([]);
+            setCurrentCanvasId(null);
+            setCurrentCanvasName("");
+            setCanvasNameInput("");
+            setCurrentCanvasIsDraft(false);
+            setHasUnsavedChanges(false);
+          }}
         />
         <AppWelcomeScreen
           onCollabDialogOpen={onCollabDialogOpen}
           isCollabEnabled={!isCollabDisabled}
+          backendLoggedIn={backendLoggedIn}
+          onBackendLogin={() => redirectToBackendLogin()}
         />
         <OverwriteConfirmDialog>
           <OverwriteConfirmDialog.Actions.ExportToImage />
